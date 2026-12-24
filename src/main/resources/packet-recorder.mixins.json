@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.yourname.packetrecorder.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "ExampleMixin",
+    "PacketInterceptorMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}
