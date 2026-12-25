@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -285,7 +286,51 @@ public class PacketLogWriter {
             Object count = readField(stack, "count");
             if (count != null) d.addProperty("count", String.valueOf(count));
         }
+
+        extractChatText(packet, d);
         return d;
+    }
+
+    // 聊天文本提取：兼容 26.3 的几种包名和字段名
+    private static void extractChatText(Object packet, JsonObject d) {
+        String name = packet.getClass().getSimpleName();
+        boolean isChatPacket = name.contains("Chat") || name.contains("SystemChat");
+        if (!isChatPacket) return;
+
+        // 1. 直接是 Component 的字段
+        for (String field : new String[]{"message", "content", "text", "unsignedContent", "formatted"}) {
+            Object v = readField(packet, field);
+            if (v == null) continue;
+            if (v instanceof Component c) {
+                d.addProperty("text", c.getString());
+                return;
+            }
+            if (v instanceof String s) {
+                d.addProperty("text", s);
+                return;
+            }
+        }
+
+        // 2. ServerboundChatPacket 可能在 message / content 里是 String，上面已覆盖
+        // 3. ClientboundPlayerChatPacket 的 content 可能是 PlayerChatMessage 对象，里面有 signedContent / unsignedContent
+        Object content = readField(packet, "content");
+        if (content != null && !(content instanceof Component)) {
+            Object inner = readField(content, "unsignedContent");
+            if (inner instanceof Component c) {
+                d.addProperty("text", c.getString());
+                return;
+            }
+            inner = readField(content, "decoratedContent");
+            if (inner instanceof Component c) {
+                d.addProperty("text", c.getString());
+                return;
+            }
+            inner = readField(content, "signedContent");
+            if (inner instanceof Component c) {
+                d.addProperty("text", c.getString());
+                return;
+            }
+        }
     }
 
     private static void putIfExists(Object obj, JsonObject d, String fieldName) {
