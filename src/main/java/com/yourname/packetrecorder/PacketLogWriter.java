@@ -1,13 +1,16 @@
 package com.yourname.packetrecorder;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -15,7 +18,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.Set;
+import java.util.TimeZone;
 
 public class PacketLogWriter {
     private static final String MOD_ID = "packet-recorder";
@@ -26,7 +31,6 @@ public class PacketLogWriter {
     private static Path s2cFile;
     private static boolean initialized = false;
 
-    // 这些重点包逐条记录，绝不合并
     private static final Set<String> NEVER_MERGE = Set.of(
             "ServerboundContainerClickPacket", "ServerboundClickSlotPacket",
             "ClientboundContainerSetContentPacket", "ClientboundContainerSetSlotPacket",
@@ -39,7 +43,6 @@ public class PacketLogWriter {
             "ServerboundPickItemFromBlockPacket"
     );
 
-    // 合并缓冲（严格按相邻同包合并，一旦换包就 flush）
     private static String lastC2sKey = null;
     private static JsonObject lastC2sObj = null;
     private static long lastC2sFirst = 0;
@@ -87,15 +90,67 @@ public class PacketLogWriter {
                 .getModContainer("fabricloader")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
                 .orElse("unknown"));
-        meta.addProperty("javaVersion", System.getProperty("java.version"));
+
         meta.addProperty("os", System.getProperty("os.name"));
+        meta.addProperty("osVersion", System.getProperty("os.version"));
         meta.addProperty("arch", System.getProperty("os.arch"));
+        meta.addProperty("javaVersion", System.getProperty("java.version"));
+        meta.addProperty("javaVendor", System.getProperty("java.vendor"));
+        meta.addProperty("javaVmName", System.getProperty("java.vm.name"));
+        meta.addProperty("userName", System.getProperty("user.name"));
+        meta.addProperty("userDir", System.getProperty("user.dir"));
+        meta.addProperty("locale", Locale.getDefault().toString());
+        meta.addProperty("timeZone", TimeZone.getDefault().getID());
+
+        meta.addProperty("deviceBrand", getAndroidProp("ro.product.brand"));
+        meta.addProperty("deviceModel", getAndroidProp("ro.product.model"));
+        meta.addProperty("androidVersion", getAndroidProp("ro.build.version.release"));
+        meta.addProperty("androidSdk", getAndroidProp("ro.build.version.sdk"));
+
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) {
+                meta.addProperty("screenWidth", mc.getWindow().getWidth());
+                meta.addProperty("screenHeight", mc.getWindow().getHeight());
+                meta.addProperty("singleplayer", mc.getSingleplayerServer() != null);
+                if (mc.getConnection() != null && mc.getConnection().getServerData() != null) {
+                    meta.addProperty("serverAddress", mc.getConnection().getServerData().ip);
+                }
+                if (mc.player != null) {
+                    meta.addProperty("playerName", mc.player.getName().getString());
+                    meta.addProperty("playerUUID", mc.player.getUUID().toString());
+                }
+            }
+        } catch (Throwable ignored) {}
+
         meta.addProperty("modVersion", FabricLoader.getInstance()
                 .getModContainer(MOD_ID)
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
                 .orElse("unknown"));
+        try {
+            var mods = FabricLoader.getInstance().getAllMods();
+            meta.addProperty("modCount", mods.size());
+            JsonArray arr = new JsonArray();
+            for (var m : mods) {
+                arr.add(m.getMetadata().getId() + "@" + m.getMetadata().getVersion().getFriendlyString());
+            }
+            meta.add("modList", arr);
+        } catch (Throwable ignored) {}
+
         meta.addProperty("sessionStart", System.currentTimeMillis());
         appendLine(file, GSON.toJson(meta));
+    }
+
+    private static String getAndroidProp(String key) {
+        try {
+            Process p = Runtime.getRuntime().exec(new String[]{"getprop", key});
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(p.getInputStream()))) {
+                String line = br.readLine();
+                if (line != null && !line.isEmpty()) return line.trim();
+            }
+        } catch (Throwable ignored) {}
+        return "unknown";
     }
 
     public static void record(String dir, Object packet) {
@@ -105,6 +160,11 @@ public class PacketLogWriter {
 
         String name = packet.getClass().getSimpleName();
         String outerName = name.contains("$") ? name.substring(0, name.indexOf('$')) : name;
+
+        if ("S2C".equals(dir) && (name.startsWith("Serverbound") || outerName.startsWith("Serverbound"))) {
+            return;
+        }
+
         boolean neverMerge = NEVER_MERGE.contains(name) || NEVER_MERGE.contains(outerName);
         JsonObject data = extractFields(packet);
 
@@ -202,15 +262,20 @@ public class PacketLogWriter {
 
     private static JsonObject extractFields(Object packet) {
         JsonObject d = new JsonObject();
-        putIfExists(packet, d, "syncId");
+        putIfExists(packet, d, "window_id");
+        putIfExists(packet, d, "state_id");
         putIfExists(packet, d, "slot");
         putIfExists(packet, d, "button");
+        putIfExists(packet, d, "mode");
+        putIfExists(packet, d, "revision");
+        putIfExists(packet, d, "syncId");
         putIfExists(packet, d, "actionType");
         putIfExists(packet, d, "action");
-        putIfExists(packet, d, "revision");
 
         Object stack = readField(packet, "stack");
         if (stack == null) stack = readField(packet, "itemStack");
+        if (stack == null) stack = readField(packet, "slot_data");
+        if (stack == null) stack = readField(packet, "carried_item");
         if (stack != null) {
             Object item = readField(stack, "item");
             if (item != null) {
