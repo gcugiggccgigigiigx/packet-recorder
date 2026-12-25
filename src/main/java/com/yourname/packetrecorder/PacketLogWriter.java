@@ -291,13 +291,18 @@ public class PacketLogWriter {
         return d;
     }
 
-    // 聊天文本提取：兼容 26.3 的几种包名和字段名
     private static void extractChatText(Object packet, JsonObject d) {
         String name = packet.getClass().getSimpleName();
         boolean isChatPacket = name.contains("Chat") || name.contains("SystemChat");
         if (!isChatPacket) return;
 
-        // 1. 直接是 Component 的字段
+        // 聊天指令：command 字段
+        Object command = readField(packet, "command");
+        if (command instanceof String s) {
+            d.addProperty("command", s);
+        }
+
+        // 普通聊天：message / content / text / unsignedContent / formatted
         for (String field : new String[]{"message", "content", "text", "unsignedContent", "formatted"}) {
             Object v = readField(packet, field);
             if (v == null) continue;
@@ -311,24 +316,19 @@ public class PacketLogWriter {
             }
         }
 
-        // 2. ServerboundChatPacket 可能在 message / content 里是 String，上面已覆盖
-        // 3. ClientboundPlayerChatPacket 的 content 可能是 PlayerChatMessage 对象，里面有 signedContent / unsignedContent
+        // PlayerChatPacket 嵌套字段
         Object content = readField(packet, "content");
-        if (content != null && !(content instanceof Component)) {
-            Object inner = readField(content, "unsignedContent");
-            if (inner instanceof Component c) {
-                d.addProperty("text", c.getString());
-                return;
-            }
-            inner = readField(content, "decoratedContent");
-            if (inner instanceof Component c) {
-                d.addProperty("text", c.getString());
-                return;
-            }
-            inner = readField(content, "signedContent");
-            if (inner instanceof Component c) {
-                d.addProperty("text", c.getString());
-                return;
+        if (content != null && !(content instanceof Component) && !(content instanceof String)) {
+            for (String innerField : new String[]{"unsignedContent", "decoratedContent", "signedContent"}) {
+                Object inner = readField(content, innerField);
+                if (inner instanceof Component c) {
+                    d.addProperty("text", c.getString());
+                    return;
+                }
+                if (inner instanceof String s) {
+                    d.addProperty("text", s);
+                    return;
+                }
             }
         }
     }
