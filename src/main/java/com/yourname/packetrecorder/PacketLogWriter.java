@@ -5,7 +5,12 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -13,12 +18,14 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Base64;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
@@ -42,6 +49,11 @@ public class PacketLogWriter {
             "ServerboundPlayerActionPacket", "ServerboundPunchPacket",
             "ServerboundSwingPacket", "ServerboundInteractPacket",
             "ServerboundPickItemFromBlockPacket"
+    );
+
+    // 跳过的字段名（太大或没意义）
+    private static final Set<String> SKIP_FIELDS = Set.of(
+            "serializer", "streamCodec", "type", "direction", "TYPE", "STREAM_CODEC"
     );
 
     private static String lastC2sKey = null;
@@ -91,7 +103,6 @@ public class PacketLogWriter {
                 .getModContainer("fabricloader")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
                 .orElse("unknown"));
-
         meta.addProperty("os", System.getProperty("os.name"));
         meta.addProperty("osVersion", System.getProperty("os.version"));
         meta.addProperty("arch", System.getProperty("os.arch"));
@@ -102,12 +113,10 @@ public class PacketLogWriter {
         meta.addProperty("userDir", System.getProperty("user.dir"));
         meta.addProperty("locale", Locale.getDefault().toString());
         meta.addProperty("timeZone", TimeZone.getDefault().getID());
-
         meta.addProperty("deviceBrand", getAndroidProp("ro.product.brand"));
         meta.addProperty("deviceModel", getAndroidProp("ro.product.model"));
         meta.addProperty("androidVersion", getAndroidProp("ro.build.version.release"));
         meta.addProperty("androidSdk", getAndroidProp("ro.build.version.sdk"));
-
         try {
             Minecraft mc = Minecraft.getInstance();
             if (mc != null) {
@@ -123,7 +132,6 @@ public class PacketLogWriter {
                 }
             }
         } catch (Throwable ignored) {}
-
         meta.addProperty("modVersion", FabricLoader.getInstance()
                 .getModContainer(MOD_ID)
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
@@ -137,7 +145,6 @@ public class PacketLogWriter {
             }
             meta.add("modList", arr);
         } catch (Throwable ignored) {}
-
         meta.addProperty("sessionStart", System.currentTimeMillis());
         appendLine(file, GSON.toJson(meta));
     }
@@ -261,84 +268,132 @@ public class PacketLogWriter {
         appendLine(file, GSON.toJson(obj));
     }
 
+    // ====== 通用字段挖掘 ======
     private static JsonObject extractFields(Object packet) {
         JsonObject d = new JsonObject();
-        putIfExists(packet, d, "window_id");
-        putIfExists(packet, d, "state_id");
-        putIfExists(packet, d, "slot");
-        putIfExists(packet, d, "button");
-        putIfExists(packet, d, "mode");
-        putIfExists(packet, d, "revision");
-        putIfExists(packet, d, "syncId");
-        putIfExists(packet, d, "actionType");
-        putIfExists(packet, d, "action");
-
-        Object stack = readField(packet, "stack");
-        if (stack == null) stack = readField(packet, "itemStack");
-        if (stack == null) stack = readField(packet, "slot_data");
-        if (stack == null) stack = readField(packet, "carried_item");
-        if (stack != null) {
-            Object item = readField(stack, "item");
-            if (item != null) {
-                Object id = readField(item, "value");
-                d.addProperty("item", String.valueOf(id != null ? id : item));
+        Class<?> c = packet.getClass();
+        while (c != null && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (SKIP_FIELDS.contains(f.getName())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(packet);
+                    if (v == null) continue;
+                    putValue(d, f.getName(), v, 0);
+                } catch (Throwable ignored) {}
             }
-            Object count = readField(stack, "count");
-            if (count != null) d.addProperty("count", String.valueOf(count));
+            c = c.getSuperclass();
         }
-
-        extractChatText(packet, d);
         return d;
     }
 
-    private static void extractChatText(Object packet, JsonObject d) {
-        String name = packet.getClass().getSimpleName();
-        boolean isChatPacket = name.contains("Chat") || name.contains("SystemChat");
-        if (!isChatPacket) return;
-
-        // 聊天指令：command 字段
-        Object command = readField(packet, "command");
-        if (command instanceof String s) {
-            d.addProperty("command", s);
-        }
-
-        // 普通聊天：message / content / text / unsignedContent / formatted
-        for (String field : new String[]{"message", "content", "text", "unsignedContent", "formatted"}) {
-            Object v = readField(packet, field);
-            if (v == null) continue;
-            if (v instanceof Component c) {
-                d.addProperty("text", c.getString());
-                return;
-            }
-            if (v instanceof String s) {
-                d.addProperty("text", s);
-                return;
-            }
-        }
-
-        // PlayerChatPacket 嵌套字段
-        Object content = readField(packet, "content");
-        if (content != null && !(content instanceof Component) && !(content instanceof String)) {
-            for (String innerField : new String[]{"unsignedContent", "decoratedContent", "signedContent"}) {
-                Object inner = readField(content, innerField);
-                if (inner instanceof Component c) {
-                    d.addProperty("text", c.getString());
-                    return;
-                }
-                if (inner instanceof String s) {
-                    d.addProperty("text", s);
-                    return;
-                }
-            }
-        }
-    }
-
-    private static void putIfExists(Object obj, JsonObject d, String fieldName) {
-        Object v = readField(obj, fieldName);
+    private static void putValue(JsonObject d, String key, Object v, int depth) {
         if (v == null) return;
-        if (v instanceof Number n) d.addProperty(fieldName, n);
-        else if (v instanceof Boolean b) d.addProperty(fieldName, b);
-        else d.addProperty(fieldName, String.valueOf(v));
+        if (depth > 4) return;
+
+        if (v instanceof Number n) {
+            d.addProperty(key, n);
+            return;
+        }
+        if (v instanceof Boolean b) {
+            d.addProperty(key, b);
+            return;
+        }
+        if (v instanceof String s) {
+            d.addProperty(key, s);
+            return;
+        }
+        if (v instanceof Enum<?> e) {
+            d.addProperty(key, e.name());
+            return;
+        }
+        if (v instanceof Identifier id) {
+            d.addProperty(key, id.toString());
+            return;
+        }
+        if (v instanceof Component comp) {
+            d.addProperty(key, comp.getString());
+            return;
+        }
+        if (v instanceof Item item) {
+            try {
+                d.addProperty(key, item.toString());
+            } catch (Throwable ignored) {
+                d.addProperty(key, "item@" + System.identityHashCode(item));
+            }
+            return;
+        }
+        if (v instanceof ItemStack stack) {
+            try {
+                Object item = readField(stack, "item");
+                Object count = readField(stack, "count");
+                if (item != null) d.addProperty(key + ".item", String.valueOf(item));
+                if (count != null) d.addProperty(key + ".count", String.valueOf(count));
+            } catch (Throwable ignored) {}
+            return;
+        }
+        if (v instanceof BlockPos pos) {
+            d.addProperty(key + ".x", pos.getX());
+            d.addProperty(key + ".y", pos.getY());
+            d.addProperty(key + ".z", pos.getZ());
+            return;
+        }
+        if (v instanceof Direction dir) {
+            d.addProperty(key, dir.name());
+            return;
+        }
+        if (v instanceof byte[] bytes) {
+            if (bytes.length <= 512) {
+                d.addProperty(key, Base64.getEncoder().encodeToString(bytes));
+            } else {
+                d.addProperty(key, "byte[" + bytes.length + "]");
+            }
+            return;
+        }
+        if (v instanceof int[] arr) {
+            if (arr.length <= 64) {
+                JsonArray ja = new JsonArray();
+                for (int i : arr) ja.add(i);
+                d.add(key, ja);
+            } else {
+                d.addProperty(key, "int[" + arr.length + "]");
+            }
+            return;
+        }
+        if (v instanceof Iterable<?> iter) {
+            JsonArray ja = new JsonArray();
+            int i = 0;
+            for (Object o : iter) {
+                if (i >= 32) break;
+                ja.add(String.valueOf(o));
+                i++;
+            }
+            d.add(key, ja);
+            return;
+        }
+        // 其他对象：递归读一层
+        if (depth < 2) {
+            Class<?> vc = v.getClass();
+            // 只递归 minecraft 包下的类，避免把 java.net.* 之类的序列化进去
+            String pkg = vc.getName();
+            if (pkg.startsWith("net.minecraft.")) {
+                Class<?> cur = vc;
+                while (cur != null && cur != Object.class) {
+                    for (Field f : cur.getDeclaredFields()) {
+                        if (Modifier.isStatic(f.getModifiers())) continue;
+                        if (SKIP_FIELDS.contains(f.getName())) continue;
+                        try {
+                            f.setAccessible(true);
+                            Object fv = f.get(v);
+                            if (fv == null) continue;
+                            putValue(d, key + "." + f.getName(), fv, depth + 1);
+                        } catch (Throwable ignored) {}
+                    }
+                    cur = cur.getSuperclass();
+                }
+            }
+        }
     }
 
     private static Object readField(Object obj, String fieldName) {
