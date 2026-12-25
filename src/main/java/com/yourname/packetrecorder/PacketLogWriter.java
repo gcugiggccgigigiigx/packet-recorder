@@ -3,98 +3,256 @@ package com.yourname.packetrecorder;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Set;
 
 public class PacketLogWriter {
     private static final String MOD_ID = "packet-recorder";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     private static final Gson GSON = new Gson();
 
-    private static Path clientFile;
+    private static Path c2sFile;
+    private static Path s2cFile;
     private static boolean initialized = false;
+
+    // 这些重点包逐条记录，绝不合并
+    private static final Set<String> NEVER_MERGE = Set.of(
+            "ServerboundContainerClickPacket", "ServerboundClickSlotPacket",
+            "ClientboundContainerSetContentPacket", "ClientboundContainerSetSlotPacket",
+            "ClientboundInventoryPacket", "ServerboundSetCreativeModeSlotPacket",
+            "ServerboundChatPacket", "ServerboundChatCommandPacket",
+            "ClientboundPlayerChatPacket", "ClientboundSystemChatPacket",
+            "ServerboundUseItemPacket", "ServerboundUseItemOnPacket",
+            "ServerboundPlayerActionPacket", "ServerboundPunchPacket",
+            "ServerboundSwingPacket", "ServerboundInteractPacket",
+            "ServerboundPickItemFromBlockPacket"
+    );
+
+    // 合并缓冲（严格按相邻同包合并，一旦换包就 flush）
+    private static String lastC2sKey = null;
+    private static JsonObject lastC2sObj = null;
+    private static long lastC2sFirst = 0;
+    private static long lastC2sLast = 0;
+    private static int lastC2sCount = 0;
+
+    private static String lastS2cKey = null;
+    private static JsonObject lastS2cObj = null;
+    private static long lastS2cFirst = 0;
+    private static long lastS2cLast = 0;
+    private static int lastS2cCount = 0;
 
     public static void init() {
         if (initialized) return;
         initialized = true;
 
         String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
-        Path base = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID).resolve(ts);
+        Path root = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID).resolve(ts);
         try {
-            Files.createDirectories(base);
-            clientFile = base.resolve("client.jsonl");
+            boolean singleplayer = false;
+            try {
+                Minecraft mc = Minecraft.getInstance();
+                singleplayer = mc != null && mc.getSingleplayerServer() != null;
+            } catch (Throwable ignored) {}
 
-            JsonObject meta = new JsonObject();
-            meta.addProperty("side", "client");
-            meta.addProperty("mcVersion", "26.3");
-            meta.addProperty("loader", "fabric");
-            meta.addProperty("loaderVersion", FabricLoader.getInstance()
-                    .getModContainer("fabricloader")
-                    .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                    .orElse("unknown"));
-            meta.addProperty("javaVersion", System.getProperty("java.version"));
-            meta.addProperty("os", System.getProperty("os.name"));
-            meta.addProperty("arch", System.getProperty("os.arch"));
-            meta.addProperty("modVersion", FabricLoader.getInstance()
-                    .getModContainer(MOD_ID)
-                    .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                    .orElse("unknown"));
-            meta.addProperty("sessionStart", System.currentTimeMillis());
+            Path dir = root.resolve(singleplayer ? "singleplayer" : "multiplayer");
+            Files.createDirectories(dir);
+            c2sFile = dir.resolve("c2s.jsonl");
+            s2cFile = dir.resolve("s2c.jsonl");
 
-            appendLine(clientFile, GSON.toJson(meta));
-            LOGGER.info("[PacketRecorder] Logging to {}", clientFile.toAbsolutePath());
+            writeMeta(c2sFile, "c2s");
+            writeMeta(s2cFile, "s2c");
+            LOGGER.info("[PacketRecorder] Logging to {}", dir.toAbsolutePath());
         } catch (IOException e) {
             LOGGER.error("[PacketRecorder] Init failed", e);
         }
     }
 
-    public static void record(String dir, Object packet) {
-        if (!initialized) init();
-        if (clientFile == null) return;
-
-        String name = packet.getClass().getSimpleName();
-
-        // 过滤挂机时刷屏的移动包，避免日志被撑爆
-        if (name.startsWith("PlayerMoveC2SPacket")) {
-            return;
-        }
-
-        JsonObject obj = new JsonObject();
-        obj.addProperty("t", System.currentTimeMillis());
-        obj.addProperty("dir", dir);
-        obj.addProperty("pkt", name);
-        obj.add("d", extractFields(packet, name));
-
-        appendLine(clientFile, GSON.toJson(obj));
+    private static void writeMeta(Path file, String side) {
+        JsonObject meta = new JsonObject();
+        meta.addProperty("side", side);
+        meta.addProperty("mcVersion", "26.3");
+        meta.addProperty("loader", "fabric");
+        meta.addProperty("loaderVersion", FabricLoader.getInstance()
+                .getModContainer("fabricloader")
+                .map(m -> m.getMetadata().getVersion().getFriendlyString())
+                .orElse("unknown"));
+        meta.addProperty("javaVersion", System.getProperty("java.version"));
+        meta.addProperty("os", System.getProperty("os.name"));
+        meta.addProperty("arch", System.getProperty("os.arch"));
+        meta.addProperty("modVersion", FabricLoader.getInstance()
+                .getModContainer(MOD_ID)
+                .map(m -> m.getMetadata().getVersion().getFriendlyString())
+                .orElse("unknown"));
+        meta.addProperty("sessionStart", System.currentTimeMillis());
+        appendLine(file, GSON.toJson(meta));
     }
 
-    private static JsonObject extractFields(Object packet, String name) {
+    public static void record(String dir, Object packet) {
+        if (!initialized) init();
+        Path file = "C2S".equals(dir) ? c2sFile : s2cFile;
+        if (file == null) return;
+
+        String name = packet.getClass().getSimpleName();
+        String outerName = name.contains("$") ? name.substring(0, name.indexOf('$')) : name;
+        boolean neverMerge = NEVER_MERGE.contains(name) || NEVER_MERGE.contains(outerName);
+        JsonObject data = extractFields(packet);
+
+        if ("C2S".equals(dir)) {
+            handleC2S(file, name, data, neverMerge);
+        } else {
+            handleS2C(file, name, data, neverMerge);
+        }
+    }
+
+    private static void handleC2S(Path file, String name, JsonObject data, boolean neverMerge) {
+        long now = System.currentTimeMillis();
+        if (neverMerge) {
+            flushC2S(file);
+            writeSingle(file, now, "C2S", name, data);
+            return;
+        }
+        if (name.equals(lastC2sKey) && lastC2sObj != null) {
+            lastC2sCount++;
+            lastC2sLast = now;
+            lastC2sObj.addProperty("count", lastC2sCount);
+            lastC2sObj.addProperty("from", lastC2sFirst);
+            lastC2sObj.addProperty("to", lastC2sLast);
+        } else {
+            flushC2S(file);
+            lastC2sKey = name;
+            lastC2sFirst = now;
+            lastC2sLast = now;
+            lastC2sCount = 1;
+            lastC2sObj = new JsonObject();
+            lastC2sObj.addProperty("dir", "C2S");
+            lastC2sObj.addProperty("pkt", name);
+            if (data.size() > 0) lastC2sObj.add("d", data);
+        }
+    }
+
+    private static void handleS2C(Path file, String name, JsonObject data, boolean neverMerge) {
+        long now = System.currentTimeMillis();
+        if (neverMerge) {
+            flushS2C(file);
+            writeSingle(file, now, "S2C", name, data);
+            return;
+        }
+        if (name.equals(lastS2cKey) && lastS2cObj != null) {
+            lastS2cCount++;
+            lastS2cLast = now;
+            lastS2cObj.addProperty("count", lastS2cCount);
+            lastS2cObj.addProperty("from", lastS2cFirst);
+            lastS2cObj.addProperty("to", lastS2cLast);
+        } else {
+            flushS2C(file);
+            lastS2cKey = name;
+            lastS2cFirst = now;
+            lastS2cLast = now;
+            lastS2cCount = 1;
+            lastS2cObj = new JsonObject();
+            lastS2cObj.addProperty("dir", "S2C");
+            lastS2cObj.addProperty("pkt", name);
+            if (data.size() > 0) lastS2cObj.add("d", data);
+        }
+    }
+
+    private static void flushC2S(Path file) {
+        if (lastC2sObj != null) {
+            lastC2sObj.addProperty("t", lastC2sFirst);
+            appendLine(file, GSON.toJson(lastC2sObj));
+            lastC2sObj = null;
+            lastC2sKey = null;
+        }
+    }
+
+    private static void flushS2C(Path file) {
+        if (lastS2cObj != null) {
+            lastS2cObj.addProperty("t", lastS2cFirst);
+            appendLine(file, GSON.toJson(lastS2cObj));
+            lastS2cObj = null;
+            lastS2cKey = null;
+        }
+    }
+
+    public static void flushAll() {
+        if (!initialized) return;
+        if (c2sFile != null) flushC2S(c2sFile);
+        if (s2cFile != null) flushS2C(s2cFile);
+    }
+
+    private static void writeSingle(Path file, long t, String dir, String name, JsonObject data) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("t", t);
+        obj.addProperty("dir", dir);
+        obj.addProperty("pkt", name);
+        if (data.size() > 0) obj.add("d", data);
+        appendLine(file, GSON.toJson(obj));
+    }
+
+    private static JsonObject extractFields(Object packet) {
         JsonObject d = new JsonObject();
-        // 第 4 步后半段会在这里补 ClickSlot / Inventory / SlotUpdate 的字段提取
-        // 现在先保持空对象，保证能编译能落盘
+        putIfExists(packet, d, "syncId");
+        putIfExists(packet, d, "slot");
+        putIfExists(packet, d, "button");
+        putIfExists(packet, d, "actionType");
+        putIfExists(packet, d, "action");
+        putIfExists(packet, d, "revision");
+
+        Object stack = readField(packet, "stack");
+        if (stack == null) stack = readField(packet, "itemStack");
+        if (stack != null) {
+            Object item = readField(stack, "item");
+            if (item != null) {
+                Object id = readField(item, "value");
+                d.addProperty("item", String.valueOf(id != null ? id : item));
+            }
+            Object count = readField(stack, "count");
+            if (count != null) d.addProperty("count", String.valueOf(count));
+        }
         return d;
+    }
+
+    private static void putIfExists(Object obj, JsonObject d, String fieldName) {
+        Object v = readField(obj, fieldName);
+        if (v == null) return;
+        if (v instanceof Number n) d.addProperty(fieldName, n);
+        else if (v instanceof Boolean b) d.addProperty(fieldName, b);
+        else d.addProperty(fieldName, String.valueOf(v));
+    }
+
+    private static Object readField(Object obj, String fieldName) {
+        Class<?> c = obj.getClass();
+        while (c != null && c != Object.class) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static synchronized void appendLine(Path file, String line) {
         try {
-            Files.writeString(
-                    file,
-                    line + System.lineSeparator(),
-                    StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.APPEND
-            );
+            Files.writeString(file, line + System.lineSeparator(), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (IOException e) {
             LOGGER.error("[PacketRecorder] Write failed", e);
         }
     }
 }
-
