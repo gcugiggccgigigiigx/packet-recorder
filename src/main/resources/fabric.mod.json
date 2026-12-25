@@ -1,31 +1,17 @@
 {
-	"schemaVersion": 1,
-	"id": "packet-recorder",
-	"version": "${version}",
-	"name": "Packet Recorder",
-	"description": "This is an example description! Tell everyone what your mod is about!",
-	"authors": [
-		"Me!"
-	],
-	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
-	},
-	"license": "CC0-1.0",
-	"icon": "assets/packet-recorder/icon.png",
-	"environment": "*",
-	"entrypoints": {
-		"main": [
-			"com.yourname.packetrecorder.PacketRecorder"
-		]
-	},
-	"mixins": [
-		"packet-recorder.mixins.json"
-	],
-	"depends": {
-		"fabricloader": ">=0.20.1",
-		"minecraft": "~26.3",
-		"java": ">=25",
-		"fabric-api": "*"
-	}
+  "schemaVersion": 1,
+  "id": "miao-chat-mod",
+  "version": "${version}",
+  "name": "Miao Chat Mod",
+  "description": "自动在聊天末尾加上喵~",
+  "authors": ["gcugiggccgigiigigx"],
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.example.miaochat.MiaoChatClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "fabric-api": "*",
+    "minecraft": "26.3"
+  }
 }

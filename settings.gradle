@@ -1,12 +1,7 @@
 pluginManagement {
-	repositories {
-		maven {
-			name = 'Fabric'
-			url = 'https://maven.fabricmc.net/'
-		}
-		gradlePluginPortal()
-	}
+    repositories {
+        maven { url 'https://maven.fabricmc.net/' }
+        gradlePluginPortal()
+    }
 }
-
-// Should match your modid
-rootProject.name = 'packet-recorder'
+rootProject.name = 'miao-chat-mod'
